@@ -25,3 +25,11 @@ services:
         read_only: true
         bind:
           create_host_path: false
+
+  frontend:
+    build:
+      args:
+        # Развёртывание в ЛВС: зависимости фронтенда ставятся из локального зеркала npm
+        # на этом же сервере (порт 4873). Зеркало на другой машине — задайте NPM_REGISTRY
+        # в .env с её адресом.
+        NPM_REGISTRY: ${NPM_REGISTRY:-http://host.docker.internal:4873/}

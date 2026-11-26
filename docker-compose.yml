@@ -46,7 +46,16 @@ services:
       retries: 3
 
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        # npm-реестр для сборки образа: по умолчанию публичный; в ЛВС — локальное
+        # зеркало npm (адрес задаёт NPM_REGISTRY в .env или prod-override)
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org/}
+      extra_hosts:
+        # host.docker.internal -> шлюз хоста: адрес работает и на Linux-сервере,
+        # где зеркало npm стоит на той же машине (prod-override подставляет его сам)
+        - "host.docker.internal:host-gateway"
     ports:
       - "8080:80"
     depends_on:

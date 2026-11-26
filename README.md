@@ -283,6 +283,45 @@ BACKEND_PORT=8001
 # OPENAI_BASE_URL=http://host.docker.internal:11434/v1
 ```
 
+## Сборка в ЛВС без интернета
+
+Бэкенд собирается офлайн: Python-зависимости и ripgrep лежат в репозитории
+(`backend/wheels`, `backend/packages`). Образу фронтенда нужен npm-реестр — в ЛВС
+это локальное зеркало npm (проект в `D:\work\prog\js\npm`). В зеркале лежат только
+те пакеты, которые в него добавили, поэтому оно наполняется по `frontend/package-lock.json`.
+
+Если зеркало работает на том же сервере, что и приложение, ничего настраивать
+не нужно: с prod-override `npm ci` идёт в `http://host.docker.internal:4873/`
+(запись `host-gateway` в compose делает этот адрес рабочим и на Linux-сервере;
+общая docker-сеть тут не подходит — BuildKit не пускает шаги сборки в
+пользовательские сети, а на рантайме приложение зеркало не использует).
+Зеркало на другой машине — укажите её адрес в `.env`:
+
+```ini
+NPM_REGISTRY=http://<сервер-зеркала>:4873/
+```
+
+Запуск — как обычно: `docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d`
+(зеркало к этому моменту должно быть запущено). Адрес передаётся в образ аргументом
+сборки; ссылки из lock на `registry.npmjs.org` npm переписывает на адрес реестра.
+Без `NPM_REGISTRY` и prod-override используется публичный реестр.
+
+После любого изменения `frontend/package-lock.json` зеркало наполняют заново на машине
+с интернетом и переносят его хранилище на сервер (как — в README зеркала):
+
+```powershell
+cd D:\work\prog\js\npm
+.\scripts\Docker-Mirror.ps1 -Mode online
+.\scripts\Docker-Fill.ps1 -Lock D:\work\prog\py\pydantic-ai-agent\frontend\package-lock.json -NoPackageList
+.\scripts\Docker-Mirror.ps1 -Mode offline
+# проверка: все архивы из lock на месте
+.\scripts\Docker-Fill.ps1 -Action verify -Lock D:\work\prog\py\pydantic-ai-agent\frontend\package-lock.json
+```
+
+Для разработки фронтенда в ЛВС без Docker —
+`.\scripts\Enable-OfflineClient.ps1 -ProjectPath <репозиторий>\frontend -Registry http://<сервер-зеркала>:4873/`:
+прописывает зеркало в `frontend\.npmrc`, после чего `npm ci` ставит только из него.
+
 ## Развёртывание Kerberos SSO
 
 Подготовка на стороне домена (однократно, с администратором домена):
