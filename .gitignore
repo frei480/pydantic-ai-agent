@@ -16,6 +16,8 @@ frontend/dist/
 # Корпус документации T-FLEX (маунтится в контейнер) — не в репо;
 # исключение — дизайн-спеки
 docs/*
-!docs/superpowers/
 .mypy_cache/
 .pytest_cache/
+.zwork/
+.ruff_cache/
+.superpowers/
