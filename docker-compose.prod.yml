@@ -1,11 +1,27 @@
 # Override для развёртывания с доменным входом (Kerberos SSO).
 # Запуск на сервере: docker compose -f docker-compose.yml -f docker-compose.prod.yml up
-# Файлы ./deploy/krb5.conf и ./secrets/docs-ai.keytab на сервере обязательны;
-# базовый docker compose up (без этого override) на дев-машине остаётся рабочим.
+# Конфигурация домена и keytab берутся с самого сервера из /etc и передаются
+# в контейнер теми же путями, только для чтения: /etc/krb5.conf и /etc/krb5.keytab.
+# Отсутствующий файл — ошибка запуска compose (create_host_path: false не даёт
+# Docker создать вместо файла пустой каталог в /etc сервера).
+# Базовый docker compose up (без этого override) на дев-машине остаётся рабочим.
 services:
   backend:
+    environment:
+      # Путь к keytab внутри контейнера; значение из .env имеет приоритет.
+      KRB5_KTNAME: ${KRB5_KTNAME:-/etc/krb5.keytab}
     volumes:
       # Конфигурация домена: KDC и realm для проверки билетов
-      - ./deploy/krb5.conf:/etc/krb5.conf:ro
+      - type: bind
+        source: /etc/krb5.conf
+        target: /etc/krb5.conf
+        read_only: true
+        bind:
+          create_host_path: false
       # Keytab сервиса HTTP/docs.corp@CORP.LOCAL (выписан администратором домена)
-      - ./secrets/docs-ai.keytab:/app/secrets/docs-ai.keytab:ro
+      - type: bind
+        source: /etc/krb5.keytab
+        target: /etc/krb5.keytab
+        read_only: true
+        bind:
+          create_host_path: false

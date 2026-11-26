@@ -291,12 +291,17 @@ BACKEND_PORT=8001
    SPN `HTTP/docs.corp@CORP.LOCAL` выписан на сервисную учётную запись,
    DNS-запись `docs.corp` резолвится на сервер приложения с рабочих станций.
    По IP Kerberos не работает — только по этому имени.
-2. **Keytab** от контроллера домена положить в `./secrets/docs-ai.keytab`
-   (монтируется read-only через `docker-compose.prod.yml`).
-3. **krb5.conf**: скопировать `deploy/krb5.conf.example` в `deploy/krb5.conf`
-   и указать реальный realm и адреса KDC (контроллеры домена, порт 88 TCP).
+2. **Keytab** сервиса (выписан администратором домена) положить на сервер в
+   `/etc/krb5.keytab` — `docker-compose.prod.yml` передаёт его в контейнер тем же
+   путём, read-only. Контейнер работает от непривилегированного пользователя
+   (`appuser`, uid 1000), поэтому файл должен быть ему читаем:
+   `chown root:1000 /etc/krb5.keytab && chmod 640 /etc/krb5.keytab`.
+3. **krb5.conf**: на сервере в `/etc/krb5.conf` должны быть указаны реальный realm
+   и адреса KDC (контроллеры домена, порт 88 TCP). Если файла нет — взять за
+   основу `deploy/krb5.conf.example`.
 4. В `.env` задать `AUTH_MODE=kerberos`, `ADMIN_USERS=ivanov,petrov`,
    `KRB5_PRINCIPAL=HTTP/docs.corp@CORP.LOCAL` (и аварийный `ADMIN_PASSWORD`).
+   `KRB5_KTNAME=/etc/krb5.keytab` при запуске с prod-override подставляется сам.
 
 Запуск на сервере:
 
@@ -306,8 +311,10 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 
 Базовый `docker compose up` (без prod-override и keytab) остаётся рабочим
 для дев-машины — режим `auto` молча переключается в `off`. На проду
-`AUTH_MODE=kerberos` обязателен: опечатка в пути keytab превращается в
-отказ запуска, а не в открытое приложение.
+`AUTH_MODE=kerberos` обязателен: нечитаемый keytab превращается в
+отказ запуска, а не в открытое приложение. С prod-override оба файла
+в `/etc` сервера обязательны: если какого-то нет, `docker compose up`
+завершается ошибкой, не подставляя на место файла пустой каталог.
 
 Браузеры рабочих станций:
 
@@ -330,7 +337,12 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
      (не совпадает principal, билет не принимается): смотреть лог бэкенда.
    - **Экран «Не удалось войти через домен»** — браузер не отдал токен: зона
      «Местная интрасеть»/Firefox не настроены, машина вне домена.
-   - Панель диагностики на экране ошибки подсказывает те же шаги.
+     Панель диагностики на экране ошибки подсказывает те же шаги.
+   - **Отказ запуска: keytab нечитаем** — `/etc/krb5.keytab` не читаем для
+     uid 1000 (права — шаг 2 подготовки).
+   - **`--check`: KDC не найдены в `/etc/krb5.conf`** — realm прописан в
+     подключаемом каталоге (`includedir /etc/krb5.conf.d/`), а в контейнер
+     передаётся только сам файл: перенести realm и KDC в `/etc/krb5.conf`.
 
 ## Разработка без Docker (локально)
 
