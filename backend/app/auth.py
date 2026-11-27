@@ -271,8 +271,12 @@ def _parse_krb5_conf(path: str) -> tuple[str | None, list[str]]:
         if section == "libdefaults" and key == "default_realm" and realm is None:
             realm = value
         elif section == "realms":
-            if not value and line.endswith("{"):
-                current_realm = key
+            if line.endswith("{"):
+                # Заголовок блока: «CORP.LOCAL = {» (стандарт) или «CORP.LOCAL {»
+                header = line[:-1].strip()
+                if header.endswith("="):
+                    header = header[:-1].strip()
+                current_realm = header.lower()
                 kdcs_by_realm.setdefault(current_realm, [])
             elif key == "kdc" and current_realm:
                 kdcs_by_realm[current_realm].append(value)
@@ -303,7 +307,7 @@ def _cli_check() -> int:
         print("Аутентификация выключена (режим off): вход не требуется.")
         return 0
 
-    print(f"Режим: kerberos")
+    print("Режим: kerberos")
     if keytab_ok:
         print(f"Keytab: читается ({config.KRB5_KEYTAB})")
     else:
