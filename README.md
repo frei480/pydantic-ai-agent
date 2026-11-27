@@ -411,6 +411,7 @@ python -X utf8 tests/test_runs.py         # фоновые запуски: 202, 
 python -X utf8 tests/test_http_sse.py     # FastAPI + SSE + SQLite
 python -X utf8 tests/test_llm_error_e2e.py     # полный дамп ошибки LLM в лог-файл
 python -X utf8 tests/test_model_list.py   # список моделей провайдера: маршрут и правило ключа
+python -X utf8 tests/test_gss_negotiate.py  # доменный вход: KDC и SPNEGO в контейнере (нужны Docker и интернет)
 node --test tests/frontend/model_filter.ts     # фильтр и лимит списка моделей
 ```
 

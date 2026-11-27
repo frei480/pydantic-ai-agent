@@ -3,4 +3,5 @@ pydantic-ai-harness[skills]>=0.68.0
 fastapi>=0.115
 uvicorn[standard]>=0.30
 aiosqlite>=0.20
-pyspnego>=0.12
+# Kerberos-акцептор для SPNEGO-входа; колесо собирается вручную (wheels/README.md)
+gssapi>=1.12; sys_platform != "win32"

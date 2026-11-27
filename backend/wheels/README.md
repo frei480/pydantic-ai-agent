@@ -9,7 +9,7 @@ Python-зависимости из `backend/requirements.txt` устанавли
 
 - Скачан 2026-11-19 командой `pip download -r requirements.txt` **внутри
   контейнера `python:3.14-slim`** — платформенная часть ровно под целевой
-  образ: CPython 3.14, linux/amd64 (manylinux). Всего 43 wheels,
+  образ: CPython 3.14, linux/amd64 (manylinux). Всего 41 wheel,
   sdist-пакетов нет — собирать ничего не нужно.
 - Версии: набор wheels и есть фиксация версий (в requirements.txt указаны
   диапазоны `>=`; резолвер выбирает из того, что лежит здесь).
@@ -30,12 +30,17 @@ docker run --rm -v "$(pwd)/backend/wheels:/out" python:3.14-slim \
 ```
 
 **Пересборка обязательна при смене базового образа** (`FROM` в Dockerfile):
-колесо привязано к платформе (linux/amd64) и ABI CPython. gssapi не входит
-в `requirements.txt` — Dockerfile ставит его отдельным аргументом из
-`/wheels`, чтобы «pip download» набора не пытался тянуть его sdist.
+колесо привязано к платформе (linux/amd64) и ABI CPython. gssapi объявлен
+в `requirements.txt` с маркером `sys_platform != "win32"` (на Windows-разработке
+не ставится), поэтому при перекачке набора его sdist появится в этой папке —
+колесо всё равно собирается командой выше, sdist после этого удалить.
 Python-зависимость gssapi — `decorator` — тоже докачивается в этот каталог
 руками (`pip download --no-deps decorator -d /out` в том же контейнере):
 резолвер найдёт её через `--find-links=/wheels`.
+
+pyspnego и его цепочка (`cryptography`, `cffi`, `pycparser`) удалены из набора:
+чистое колесо pyspnego не умеет Kerberos, а SPNEGO-вход в `app/auth.py`
+работает напрямую через python-gssapi.
 
 ## Как обновлять
 

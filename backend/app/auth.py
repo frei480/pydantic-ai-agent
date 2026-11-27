@@ -5,8 +5,8 @@
 - ``off`` — дев/тесты: псевдопользователь ``dev`` с правами админа;
 - ``auto`` — kerberos при доступном keytab, иначе off.
 
-Импорты spnego/gssapi — только лениво, внутри kerberos-кода: на Windows-машине
-разработки gssapi не устанавливается.
+Импорт gssapi — только лениво, внутри kerberos-кода: на Windows-машине
+разработки он не устанавливается.
 """
 import hashlib
 import hmac
@@ -130,9 +130,17 @@ class NegotiateError(Exception):
 
 
 def accept_negotiate_token(header_value: str) -> tuple[str, str]:
-    """Проверить Negotiate-токен из Authorization; вернуть (login, upn)."""
+    """Проверить Negotiate-токен из Authorization; вернуть (login, upn).
+
+    Работает напрямую через python-gssapi: pyspnego не используется — его
+    чистое колесо ``py3-none-any`` Kerberos не поддерживает, а NTLM-ветка
+    здесь не нужна. Сначала пробуется псевдомеханизм SPNEGO (RFC 4178,
+    обёртку разбирает сам GSS-API), при неудаче — «сырой» Kerberos-токен
+    (его кладут в Negotiate requests-kerberos и другие клиенты без
+    SPNEGO-обёртки). Ключи — из keytab (KRB5_KTNAME), principal при
+    KRB5_PRINCIPAL задаётся явно, иначе принимается любой ключ из keytab.
+    """
     import base64
-    import spnego  # лениво: только kerberos-режим, в образе/проде
 
     scheme, _, token_text = header_value.strip().partition(" ")
     if scheme.lower() != "negotiate" or not token_text:
@@ -141,25 +149,38 @@ def accept_negotiate_token(header_value: str) -> tuple[str, str]:
         in_token = base64.b64decode(token_text)
     except ValueError as exc:
         raise NegotiateError("токен не является base64") from exc
-    try:
-        # Акцептор: ключ из keytab (env KRB5_KTNAME), principal при
-        # KRB5_PRINCIPAL передаётся как spn, иначе берётся из keytab.
-        options = []
-        kwargs = {}
-        if config.KRB5_PRINCIPAL:
-            kwargs["spn"] = config.KRB5_PRINCIPAL
-        ctx = spnego.server(options=options, **kwargs)
-        ctx.step(in_token)
-        if not ctx.complete:
-            raise NegotiateError("потребовалось продолжение SPNEGO (не поддерживается)")
-        upn = ctx.username  # 'IVANOV@CORP.LOCAL'
-    except NegotiateError:
-        raise
-    except Exception as exc:  # спека: детали в лог, клиенту — краткость
-        logger.warning("Negotiate отклонён: %s", exc)
-        raise NegotiateError("билет не принят") from exc
-    login = upn.split("@", 1)[0].lower()
-    return login, upn
+    if in_token[:7] == b"NTLMSSP":
+        # Явный NTLM: доменного билета в запросе нет, паролей приложение не принимает.
+        raise NegotiateError("NTLM не поддерживается: нужен доменный билет")
+
+    import gssapi  # лениво: только kerberos-режим, в образе/проде
+
+    name = None
+    if config.KRB5_PRINCIPAL:
+        name = gssapi.Name(config.KRB5_PRINCIPAL, gssapi.NameType.kerberos_principal)
+    mechs = (gssapi.OID.from_int_seq("1.3.6.1.5.5.2"), gssapi.MechType.kerberos)
+    errors: list[str] = []
+    for mech in mechs:
+        try:
+            creds = gssapi.Credentials(usage="accept", name=name, mechs=[mech])
+        except Exception as exc:  # доступ к keytab одинаков для механизмов
+            logger.warning("Акцептор-учётные данные не получены: %s", exc)
+            raise NegotiateError("keytab недоступен") from exc
+        ctx = gssapi.SecurityContext(usage="accept", creds=creds)
+        try:
+            ctx.step(in_token)  # финальный negTokenResp браузеру не требуется
+        except Exception as exc:  # noqa: BLE001 — детали в лог, клиенту — краткость
+            errors.append(str(exc))
+            continue
+        if ctx.complete:
+            upn = str(ctx.initiator_name)  # 'IVANOV@CORP.LOCAL'
+            login = upn.split("@", 1)[0].lower()
+            return login, upn
+        # Механизм понял токен, но обмен не завершён (например, SPNEGO-хинт)
+        raise NegotiateError("потребовалось продолжение SPNEGO (не поддерживается)")
+    for error in errors:
+        logger.warning("Negotiate отклонён: %s", error)
+    raise NegotiateError("билет не принят")
 
 
 # ---- зависимости доступа ----
