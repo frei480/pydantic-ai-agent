@@ -332,9 +332,15 @@ class Handler(BaseHTTPRequestHandler):
             status, payload = 404, {"error": {"message": "Not found"}}
         elif os.getenv("MOCK_MODELS_STATUS"):
             status = int(os.getenv("MOCK_MODELS_STATUS", "500"))
+            message = "MOCK-MODELS-STATUS"
+            if os.getenv("MOCK_MODELS_ECHO_KEY") == "1":
+                # провайдер повторил ключ в тексте ошибки
+                message = "upstream rejected token " + (state["models_auth"] or "").removeprefix(
+                    "Bearer "
+                )
             payload = {
                 "error": {
-                    "message": "MOCK-MODELS-STATUS",
+                    "message": message,
                     "type": "provider_unavailable",
                     "code": status,
                 }
@@ -342,6 +348,13 @@ class Handler(BaseHTTPRequestHandler):
         elif os.getenv("MOCK_MODELS_RAW_HTML") == "1":
             # Веб-сервер вместо API: 200, но не JSON
             self._respond(200, "text/html", b"<html>not json</html>")
+            return
+        elif os.getenv("MOCK_MODELS_RAW"):
+            # Произвольное тело с типом JSON; <empty> — пустое тело
+            raw = os.getenv("MOCK_MODELS_RAW")
+            self._respond(
+                200, "application/json", b"" if raw == "<empty>" else raw.encode()
+            )
             return
         else:
             payload = self._models_page(url.query)

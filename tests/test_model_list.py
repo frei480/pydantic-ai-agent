@@ -140,6 +140,28 @@ async def check_list_models_failures():
             raise AssertionError("закрытый порт не поднял APIConnectionError")
 
 
+async def check_list_models_rejects_non_lists():
+    # провайдер ответил «не списком»: текст с типом JSON, пустое тело, data не список
+    with mock_server() as (base_url, _):
+        for raw in ("OK", "<empty>", '{"object":"list","data":{"a":1}}'):
+            with patch.dict(os.environ, {"MOCK_MODELS_RAW": raw}):
+                try:
+                    await agent.list_models(custom_settings(base_url))
+                except agent.ModelListError:
+                    continue
+                raise AssertionError(f"ответ {raw!r} не признан «не списком моделей»")
+        # записи с id не строкой пропускаются
+        raw = '{"object":"list","data":[{"id":7},{"id":true},{"id":["x"]},{"id":""},{"id":"b"}]}'
+        with patch.dict(os.environ, {"MOCK_MODELS_RAW": raw}):
+            assert await agent.list_models(custom_settings(base_url)) == ["b"]
+        # has_more строкой, а не true — продолжать страницы не нужно
+        raw = '{"object":"list","data":[{"id":"a"}],"has_more":"false","last_id":"a"}'
+        mock_llm_server.state["models_requests"] = 0
+        with patch.dict(os.environ, {"MOCK_MODELS_RAW": raw}):
+            assert await agent.list_models(custom_settings(base_url)) == ["a"]
+        assert mock_llm_server.state["models_requests"] == 1
+
+
 async def check_models_route_returns_sorted_ids():
     with mock_server() as (base_url, _):
         with patch.dict(os.environ, {"MOCK_MODELS": "zeta,Alpha,alpha"}):
@@ -229,6 +251,44 @@ async def check_models_route_provider_errors():
                 assert STORED_KEY not in log_text
 
 
+async def check_models_route_not_a_list():
+    # провайдер ответил не списком моделей — 502 с подсказкой, а не 500
+    not_a_list = ("OK", "<empty>", '{"object":"list","data":{"a":1}}')
+    with mock_server() as (base_url, _):
+        async with stored_connection(base_url):
+            body = {"provider": "custom", "base_url": base_url}
+            async with api_client() as client:
+                for raw in not_a_list:
+                    with patch.dict(os.environ, {"MOCK_MODELS_RAW": raw}):
+                        with unittest.TestCase().assertLogs("app.main", level="WARNING"):
+                            response = await client.post("/api/settings/models", json=body)
+                    assert response.status_code == 502, (raw, response.text)
+                    assert "не список моделей" in response.text, response.text
+                # записи с id не строкой пропускаются
+                raw = '{"object":"list","data":[{"id":7},{"id":true},{"id":["x"]},{"id":""},{"id":"b"}]}'
+                with patch.dict(os.environ, {"MOCK_MODELS_RAW": raw}):
+                    response = await client.post("/api/settings/models", json=body)
+                assert response.status_code == 200, response.text
+                assert response.json() == {"models": ["b"]}
+
+
+async def check_models_route_never_returns_key():
+    # провайдер повторил ключ в тексте ошибки с непредусмотренным кодом
+    with mock_server() as (base_url, _):
+        async with stored_connection(base_url):
+            async with api_client() as client:
+                same = {"provider": "custom", "base_url": base_url}
+                typed = {**same, "api_key": "sk-typed-secret"}
+                env = {"MOCK_MODELS_STATUS": "500", "MOCK_MODELS_ECHO_KEY": "1"}
+                for payload, secret in ((same, STORED_KEY), (typed, "sk-typed-secret")):
+                    with patch.dict(os.environ, env):
+                        with unittest.TestCase().assertLogs("app.main", level="WARNING") as logs:
+                            response = await client.post("/api/settings/models", json=payload)
+                    assert response.status_code == 502, response.text
+                    assert secret not in response.text, response.text
+                    assert secret not in "\n".join(logs.output)
+
+
 async def check_models_route_validation():
     with mock_server() as (base_url, _):
         # даже если проверка сломается, запрос уйдёт в мок, а не наружу
@@ -294,9 +354,12 @@ asyncio.run(check_list_models_sorted_unique_pages())
 asyncio.run(check_list_models_skips_broken_items())
 asyncio.run(check_list_models_stops_on_broken_pagination())
 asyncio.run(check_list_models_failures())
+asyncio.run(check_list_models_rejects_non_lists())
 asyncio.run(check_models_route_returns_sorted_ids())
 asyncio.run(check_models_route_stored_key_rule())
 asyncio.run(check_models_route_provider_errors())
+asyncio.run(check_models_route_not_a_list())
+asyncio.run(check_models_route_never_returns_key())
 asyncio.run(check_models_route_validation())
 asyncio.run(check_models_route_requires_admin())
 print("MODEL-LIST-OK")

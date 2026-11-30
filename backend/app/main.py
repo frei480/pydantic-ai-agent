@@ -220,7 +220,13 @@ def _provider_error_message(exc: Exception) -> str:
     return str(exc)[:500]
 
 
-def _model_list_error_message(exc: Exception) -> str:
+def _without_secret(text: str, secret: str) -> str:
+    """Убирает ключ из текста ошибки: провайдер может повторить его в сообщении."""
+    return text.replace(secret, "…") if secret else text
+
+
+def _model_list_error_message(exc: Exception, secret: str = "") -> str:
+    """Причина сбоя списка моделей для ответа администратору — без ключа."""
     if isinstance(exc, APIConnectionError):  # включая APITimeoutError
         return (
             "Не удалось подключиться к API-адресу за "
@@ -237,7 +243,7 @@ def _model_list_error_message(exc: Exception) -> str:
             )
         if exc.status_code == 429:
             return _provider_error_message(exc)
-    return str(exc)[:500]
+    return _without_secret(str(exc), secret)[:500]
 
 
 # -------------------------------------------------------------------
@@ -584,7 +590,9 @@ async def list_provider_models(
         logger.warning(
             "Список моделей не получен (provider=%s): %s", body.provider, type(exc).__name__
         )
-        raise HTTPException(status_code=502, detail=_model_list_error_message(exc)) from exc
+        raise HTTPException(
+            status_code=502, detail=_model_list_error_message(exc, secret=api_key)
+        ) from exc
 
 
 @app.get("/api/health/model")

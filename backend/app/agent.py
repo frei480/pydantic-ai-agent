@@ -570,6 +570,7 @@ async def probe_model() -> bool:
 
 MODELS_LIST_TIMEOUT_SECONDS = 10.0
 MODELS_LIST_MAX_PAGES = 50
+_NOT_A_MODEL_LIST = "Провайдер вернул не список моделей. Проверьте API-адрес."
 
 
 class ModelListError(Exception):
@@ -592,22 +593,26 @@ async def list_models(settings: ModelSettings) -> list[str]:
                     timeout=MODELS_LIST_TIMEOUT_SECONDS,
                     extra_query={"after": after} if after else None,
                 )
-            except AttributeError as exc:
-                # SDK не смог разобрать ответ не-JSON (HTML от веб-сервера и т. п.)
-                raise ModelListError(
-                    "Провайдер вернул не список моделей. Проверьте API-адрес."
-                ) from exc
+            except (AttributeError, ValueError) as exc:
+                # SDK не смог разобрать ответ: HTML, текст, пустое тело, не-объект
+                raise ModelListError(_NOT_A_MODEL_LIST) from exc
+            items = getattr(page, "data", None)
+            if not isinstance(items, list):
+                raise ModelListError(_NOT_A_MODEL_LIST)
+            # id — только непустая строка: число или список в этом поле не модель
             page_ids = [
-                item.id
-                for item in (getattr(page, "data", None) or [])
-                if getattr(item, "id", None)
+                item_id
+                for item in items
+                if isinstance((item_id := getattr(item, "id", None)), str) and item_id
             ]
             if not page_ids:
                 break
             ids.extend(page_ids)
-            if not getattr(page, "has_more", False):
+            # следующая страница есть только при настоящем true: "false" строкой — не страница
+            if getattr(page, "has_more", False) is not True:
                 break
-            after = getattr(page, "last_id", None) or page_ids[-1]
+            last_id = getattr(page, "last_id", None)
+            after = last_id if isinstance(last_id, str) and last_id else page_ids[-1]
         return sorted(dict.fromkeys(ids), key=str.lower)
     finally:
         await provider.client.close()
