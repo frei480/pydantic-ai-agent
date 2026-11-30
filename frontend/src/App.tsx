@@ -1453,12 +1453,15 @@ function App() {
                   <span className="mb-1.5 block text-xs font-medium text-slate-700">
                     Окно контекста модели (токенов)
                   </span>
+                  {/* Шаг 1 у всех трёх полей: сервер принимает и хранит любой целый размер из
+                      диапазона, а сетка 1024/256 браковала значение по умолчанию 120000 —
+                      форму было не сохранить. */}
                   <input
                     type="number"
                     required
                     min={4096}
                     max={2_000_000}
-                    step={1024}
+                    step={1}
                     value={settings.context_window_tokens}
                     onChange={(event) =>
                       setSettings((current) => ({
@@ -1482,7 +1485,7 @@ function App() {
                     required
                     min={256}
                     max={32_768}
-                    step={256}
+                    step={1}
                     value={settings.max_agent_response_tokens}
                     onChange={(event) =>
                       setSettings((current) => ({
@@ -1502,7 +1505,7 @@ function App() {
                     required
                     min={256}
                     max={16_384}
-                    step={256}
+                    step={1}
                     value={settings.max_critic_response_tokens}
                     onChange={(event) =>
                       setSettings((current) => ({
