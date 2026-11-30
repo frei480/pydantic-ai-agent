@@ -22,7 +22,8 @@ const inputClass =
  * Поле «Модель»: свободный текст и выпадающий список моделей с поиском по подстроке.
  *
  * При входе в поле виден весь список; после изменения текста — только совпадения.
- * Выбранный пункт заполняет поле. Название, которого нет в списке, остаётся как введено.
+ * Выбранный пункт заполняет поле. Название, которого нет в списке, остаётся как введено;
+ * пока список открыт и в нём есть модели, Enter форму не отправляет.
  */
 export function ModelCombobox({
   id,
@@ -72,10 +73,12 @@ export function ModelCombobox({
       setHighlighted((index) =>
         index < 0 ? (forward ? 0 : shown.length - 1) : (index + (forward ? 1 : shown.length - 1)) % shown.length
       );
-    } else if (event.key === "Enter" && listVisible && active >= 0) {
-      // выбран подсвеченный пункт — форму не отправляем
+    } else if (event.key === "Enter" && listVisible && shown.length > 0) {
+      // Список открыт и в нём есть модели — Enter форму не отправляет:
+      // выбирает подсвеченный пункт, а без подсветки ничего не делает.
+      // Иначе набранное для поиска «GPT» сохранилось бы как название модели.
       event.preventDefault();
-      pick(shown[active]);
+      if (active >= 0) pick(shown[active]);
     } else if (event.key === "Escape" && listVisible) {
       // закрываем только список: обработчик подложки диалога не должен получить Esc
       event.preventDefault();
