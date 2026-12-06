@@ -1,9 +1,12 @@
 """Проверки режимов аутентификации, сессий пользователей и зависимостей."""
 import asyncio
+import contextlib
 import os
 import sys
 import tempfile
 import time
+import types
+import unittest
 
 from httpx import ASGITransport, AsyncClient
 
@@ -42,7 +45,8 @@ async def check_init_auth_modes():
     original_setting = config.AUTH_MODE_SETTING
     original_keytab = config.KRB5_KEYTAB
     original_mode = auth.AUTH_MODE
-    with tempfile.TemporaryDirectory() as directory:
+    # Существующий keytab включает kerberos-режим — акцептор готовит учётные данные
+    with _fake_gssapi(), tempfile.TemporaryDirectory() as directory:
         database = Database(os.path.join(directory, "auth.db"))
         await database.connect()
         try:
@@ -93,6 +97,84 @@ class _StubResponse:
         self.headers: dict[str, str] = {}
 
 
+class _FakeContext:
+    """SecurityContext поддельного gssapi: первый же шаг завершает обмен."""
+
+    def __init__(self, fake, creds):
+        self._fake = fake
+        self._mech = creds[2]  # creds — тройка (usage, name, mech)
+        self.complete = False
+        self.initiator_name = None
+
+    def step(self, token):
+        self.complete = True
+        self.initiator_name = self._fake.state["initiator"]
+        # SPNEGO возвращает токен завершения, «сырый» Kerberos — пустой
+        return b"" if self._mech == "kerberos" else self._fake.state["out"]
+
+
+class _FakeGssapi:
+    """Поддельный модуль gssapi: сценарии приёмника без krb5-библиотеки
+    (на Windows-разработке её нет)."""
+
+    NameType = types.SimpleNamespace(kerberos_principal="kerberos_principal")
+    MechType = types.SimpleNamespace(kerberos="kerberos")
+    OID = types.SimpleNamespace(from_int_seq=lambda value: value)
+
+    def __init__(self):
+        self.state = {
+            "creds": 0,  # сколько раз созданы акцептор-учётные данные
+            "error": None,  # их создание заканчивается этим исключением
+            "initiator": "IVANOV@CORP.LOCAL",  # имя в принятом билете
+            "out": b"server-token",  # токен завершения от сервера
+        }
+
+    def Name(self, value, name_type):  # noqa: N802 — имя из API gssapi
+        return value
+
+    def Credentials(self, usage, name, mechs):  # noqa: N802
+        self.state["creds"] += 1
+        if self.state["error"] is not None:
+            raise self.state["error"]
+        return (usage, name, mechs[0])
+
+    def SecurityContext(self, usage, creds):  # noqa: N802
+        return _FakeContext(self, creds)
+
+
+@contextlib.contextmanager
+def _fake_gssapi(**scenario):
+    """Подменить модуль gssapi поддельным; сценарий — ключи state."""
+    from app import auth
+
+    fake = _FakeGssapi()
+    fake.state.update(scenario)
+    sys.modules["gssapi"] = fake
+    auth._acceptor_creds = None
+    try:
+        yield fake
+    finally:
+        sys.modules.pop("gssapi", None)
+        auth._acceptor_creds = None
+
+
+@contextlib.contextmanager
+def _auth_settings(**values):
+    """Временно подменить настройки config.* и вернуть прежние при выходе."""
+    from app import auth
+
+    originals = {name: getattr(config, name) for name in values}
+    original_mode = auth.AUTH_MODE
+    for name, value in values.items():
+        setattr(config, name, value)
+    try:
+        yield
+    finally:
+        for name, value in originals.items():
+            setattr(config, name, value)
+        auth.AUTH_MODE = original_mode
+
+
 async def check_require_user_off():
     from app import auth
 
@@ -108,6 +190,139 @@ async def check_require_user_off():
         assert await auth.require_admin_user(request=None, response=_StubResponse())
     finally:
         auth.AUTH_MODE = original_mode
+
+
+async def check_acceptor_creds_created_at_startup():
+    """Акцептор-учётные данные готовятся при старте, а не при каждом входе."""
+    from app import auth
+
+    with _fake_gssapi() as fake, tempfile.TemporaryDirectory() as directory:
+        database = Database(os.path.join(directory, "startup.db"))
+        await database.connect()
+        try:
+            with _auth_settings(
+                AUTH_MODE_SETTING="kerberos",
+                KRB5_KEYTAB=os.path.join(directory, "docs.keytab"),
+                KRB5_PRINCIPAL="HTTP/docs.corp@CORP.LOCAL",
+            ):
+                with open(config.KRB5_KEYTAB, "wb") as handle:
+                    handle.write(b"keytab-bytes")
+                await auth.init_auth(database)
+                # SPNEGO и Kerberos — по одному набору учётных данных, сразу при старте
+                assert fake.state["creds"] == 2, (
+                    f"учётные данные при старте: {fake.state['creds']}, ожидалось 2"
+                )
+                for _ in range(3):
+                    # Только логин: вид остального результата меняет Task 2
+                    assert auth.accept_negotiate_token("Negotiate dGVzdA==")[0] == "ivanov"
+                assert fake.state["creds"] == 2, "входы заново читают keytab"
+        finally:
+            await database.close()
+
+
+async def check_init_auth_fails_when_creds_unavailable():
+    """Principal нет в keytab — отказ запуска и в kerberos, и в auto."""
+    from app import auth
+
+    with _fake_gssapi(error=Exception("Key table entry not found")):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Database(os.path.join(directory, "no-creds.db"))
+            await database.connect()
+            try:
+                keytab = os.path.join(directory, "docs.keytab")
+                with open(keytab, "wb") as handle:
+                    handle.write(b"keytab-bytes")
+                for setting in ("kerberos", "auto"):
+                    with _auth_settings(
+                        AUTH_MODE_SETTING=setting,
+                        KRB5_KEYTAB=keytab,
+                        KRB5_PRINCIPAL="HTTP/docs.corp@CORP.LOCAL",
+                    ):
+                        try:
+                            await auth.init_auth(database)
+                        except RuntimeError as exc:
+                            message = str(exc)
+                        else:
+                            raise AssertionError(f"AUTH_MODE={setting}: ожидался отказ запуска")
+                        assert "Key table entry not found" in message, message
+                        assert "HTTP/docs.corp@CORP.LOCAL" in message, message
+            finally:
+                await database.close()
+
+
+def check_keytab_file_prefix():
+    """KRB5_KTNAME=FILE:/etc/krb5.keytab — та же запись пути, что и без префикса."""
+    from app import auth
+
+    with tempfile.TemporaryDirectory() as directory:
+        keytab = os.path.join(directory, "docs.keytab")
+        with open(keytab, "wb") as handle:
+            handle.write(b"keytab-bytes")
+        with _auth_settings(KRB5_KEYTAB=keytab):
+            assert auth._keytab_available()
+            config.KRB5_KEYTAB = "FILE:" + keytab
+            assert auth._keytab_available(), "запись FILE:<путь> не распознана"
+            config.KRB5_KEYTAB = "FILE:" + os.path.join(directory, "missing.keytab")
+            assert not auth._keytab_available()
+
+
+def check_accept_without_creds_is_reject():
+    """Акцептор не готов и keytab не читается: вход отклонён (401), а не упал (500).
+
+    Сторожевая: проходит и на прежнем коде, остаётся как защита от регрессии.
+    """
+    from app import auth
+
+    with _fake_gssapi(error=Exception("Key table entry not found")):
+        with unittest.TestCase().assertLogs("app.auth", level="WARNING") as logs:
+            try:
+                auth.accept_negotiate_token("Negotiate dGVzdA==")
+            except auth.NegotiateError:
+                pass
+            else:
+                raise AssertionError("ожидался NegotiateError")
+        assert any("Key table entry not found" in line for line in logs.output), logs.output
+
+
+async def check_startup_failure_closes_db():
+    """Отказ запуска после соединения с БД: соединение закрывается.
+
+    Поток соединения aiosqlite не фоновый: с открытым соединением процесс не
+    завершается после «Application startup failed» — контейнер остаётся
+    «работающим» с неработающим приложением.
+    """
+    from app import auth, main
+
+    original_dbase = main.dbase
+    original_init = auth.init_auth
+    original_preload = main.preload_doc_catalogs
+
+    async def failing_init(database):
+        raise RuntimeError("отказ запуска")
+
+    with tempfile.TemporaryDirectory() as directory:
+        database = Database(os.path.join(directory, "startup-fail.db"))
+        main.dbase = database
+        auth.init_auth = failing_init
+        # Каталог документации на машине разработки отсутствует; здесь он не при чём
+        main.preload_doc_catalogs = lambda root: {}
+        try:
+            try:
+                async with main.lifespan(main.app):
+                    raise AssertionError("lifespan не должен был запуститься")
+            except RuntimeError as exc:
+                assert str(exc) == "отказ запуска"
+            try:
+                database.conn
+            except AssertionError:
+                pass  # соединение закрыто
+            else:
+                raise AssertionError("соединение с БД открыто после отказа запуска")
+        finally:
+            main.preload_doc_catalogs = original_preload
+            auth.init_auth = original_init
+            main.dbase = original_dbase
+            await database.close()
 
 
 async def check_whoami_flow():
@@ -278,6 +493,11 @@ def check_cli_kerberos_missing_keytab():
 check_session_token_roundtrip()
 asyncio.run(check_init_auth_modes())
 asyncio.run(check_require_user_off())
+asyncio.run(check_acceptor_creds_created_at_startup())
+asyncio.run(check_init_auth_fails_when_creds_unavailable())
+check_keytab_file_prefix()
+check_accept_without_creds_is_reject()
+asyncio.run(check_startup_failure_closes_db())
 asyncio.run(check_whoami_flow())
 asyncio.run(check_whoami_bad_token())
 asyncio.run(check_logout())

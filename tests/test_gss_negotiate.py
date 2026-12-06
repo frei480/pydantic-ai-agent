@@ -121,6 +121,11 @@ BACKEND_ENV = [
     "-e", "DOCS_ROOT=/app/docs",
     "-e", "API_EXAMPLES_ROOT=/app/api-examples",
 ]
+# То же окружение, но с principal, которого нет в keytab.
+WRONG_PRINCIPAL_ENV = [
+    "KRB5_PRINCIPAL=HTTP/other@TEST.LOCAL" if value.startswith("KRB5_PRINCIPAL=") else value
+    for value in BACKEND_ENV
+]
 
 
 def run(*args: str, timeout: int = 120) -> subprocess.CompletedProcess:
@@ -254,6 +259,25 @@ def main() -> int:
                      "python", "-m", "app.auth", "--check")
         assert result.returncode == 0, result.stdout + result.stderr
         print("7. app.auth --check: код 0")
+
+        # 8. Principal, которого нет в keytab: бэкенд не запускается (fail-fast) —
+        # процесс останавливается, причина в журнале. timeout 15 — чтобы бэкенд без
+        # этой проверки был снят (exit=124), а не работал дальше.
+        started = run(
+            "exec", "-u", "appuser", "-w", "/app", *WRONG_PRINCIPAL_ENV, CONTAINER,
+            "sh", "-c",
+            "timeout 15 python -m uvicorn app.main:app --host 127.0.0.1 --port 8001"
+            " > /tmp/app-wrong.log 2>&1; echo exit=$?",
+            timeout=60,
+        )
+        wrong_log = sh("cat /tmp/app-wrong.log")
+        assert "exit=124" not in started.stdout, (
+            "процесс бэкенда не завершился после отказа запуска (снят timeout);\n"
+            + wrong_log[-1500:]
+        )
+        assert "Акцептор-учётные данные не получены" in wrong_log, wrong_log
+        assert "HTTP/other@TEST.LOCAL" in wrong_log, wrong_log
+        print("8. principal нет в keytab: бэкенд остановился, причина в журнале")
     finally:
         cleanup()
 

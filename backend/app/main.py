@@ -85,21 +85,28 @@ async def lifespan(app: FastAPI):
     )
     agent.configure_agent_admin_content(admin_config, admin_content.skills_root)
     await dbase.connect()
-    await auth.init_auth(dbase)
-    settings = await dbase.get_model_settings()
-    if settings is None:
-        defaults = agent.current_model_settings()
-        await dbase.save_model_settings(
-            defaults.provider,
-            defaults.model,
-            defaults.api_key,
-            defaults.base_url,
-            defaults.context_window_tokens,
-            defaults.max_agent_response_tokens,
-            defaults.max_critic_response_tokens,
-        )
-    else:
-        agent.configure_model(agent.ModelSettings(**settings))
+    try:
+        await auth.init_auth(dbase)
+        settings = await dbase.get_model_settings()
+        if settings is None:
+            defaults = agent.current_model_settings()
+            await dbase.save_model_settings(
+                defaults.provider,
+                defaults.model,
+                defaults.api_key,
+                defaults.base_url,
+                defaults.context_window_tokens,
+                defaults.max_agent_response_tokens,
+                defaults.max_critic_response_tokens,
+            )
+        else:
+            agent.configure_model(agent.ModelSettings(**settings))
+    except BaseException:
+        # Поток соединения с БД не фоновый: с открытым соединением процесс не
+        # завершится после отказа запуска — uvicorn виснет, и контейнер остаётся
+        # «работающим» с неработающим приложением.
+        await dbase.close()
+        raise
     yield
     # Штатная остановка без открытых потоков: отменяем фоновые запуски.
     cancelled = runs_registry.cancel_all()

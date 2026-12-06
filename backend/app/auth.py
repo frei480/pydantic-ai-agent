@@ -76,8 +76,14 @@ def read_user_session(token: str, secret: str) -> str | None:
     return login
 
 
-def _keytab_available() -> bool:
+def _keytab_path() -> str:
+    """Файл keytab: KRB5_KTNAME пишут и как /etc/krb5.keytab, и как FILE:/etc/krb5.keytab."""
     keytab = config.KRB5_KEYTAB
+    return keytab[len("FILE:"):] if keytab.startswith("FILE:") else keytab
+
+
+def _keytab_available() -> bool:
+    keytab = _keytab_path()
     return bool(keytab) and os.path.isfile(keytab) and os.access(keytab, os.R_OK)
 
 
@@ -107,6 +113,8 @@ async def init_auth(dbase) -> None:
     AUTH_MODE = mode
     await session_secret(dbase)
     if AUTH_MODE == "kerberos":
+        # fail-fast: principal должен найтись в keytab, иначе вход работать не будет
+        load_acceptor_credentials()
         logger.info(
             "Аутентификация: Kerberos SSO; keytab=%s; principal=%s",
             config.KRB5_KEYTAB,
@@ -119,6 +127,45 @@ async def init_auth(dbase) -> None:
 
 
 # ---- SPNEGO-акцептор (только kerberos-режим) ----
+
+# Акцептор-учётные данные из keytab — пары (mech, creds) для SPNEGO и Kerberos.
+# Создаются один раз при старте (init_auth → load_acceptor_credentials).
+_acceptor_creds: list[tuple[object, object]] | None = None
+
+
+def load_acceptor_credentials() -> None:
+    """Прочитать keytab и подготовить акцептор-учётные данные — SPNEGO и Kerberos.
+
+    Principal — из KRB5_PRINCIPAL; если он не задан, принимается любой ключ из
+    keytab (KRB5_KTNAME). Вызывается при старте: ошибка превращается в
+    RuntimeError с причиной, чтобы приложение не запустилось со сломанным входом.
+    """
+    import gssapi  # лениво: только kerberos-режим, в образе/проде
+
+    global _acceptor_creds
+    try:
+        name = None
+        if config.KRB5_PRINCIPAL:
+            name = gssapi.Name(config.KRB5_PRINCIPAL, gssapi.NameType.kerberos_principal)
+        mechs = (gssapi.OID.from_int_seq("1.3.6.1.5.5.2"), gssapi.MechType.kerberos)
+        creds = [
+            (mech, gssapi.Credentials(usage="accept", name=name, mechs=[mech]))
+            for mech in mechs
+        ]
+    except Exception as exc:  # noqa: BLE001 — причина нужна администратору целиком
+        raise RuntimeError(
+            "Акцептор-учётные данные не получены: keytab="
+            f"{config.KRB5_KEYTAB or 'KRB5_KTNAME не задан'}; principal="
+            f"{config.KRB5_PRINCIPAL or '(любой из keytab)'}: {exc}"
+        ) from exc
+    _acceptor_creds = creds
+
+
+def _acceptor_credentials() -> list[tuple[object, object]]:
+    """Акцептор-учётные данные; если старт их не подготовил — keytab читается сейчас."""
+    if _acceptor_creds is None:
+        load_acceptor_credentials()
+    return _acceptor_creds
 
 
 class NegotiateError(Exception):
@@ -137,8 +184,8 @@ def accept_negotiate_token(header_value: str) -> tuple[str, str]:
     здесь не нужна. Сначала пробуется псевдомеханизм SPNEGO (RFC 4178,
     обёртку разбирает сам GSS-API), при неудаче — «сырой» Kerberos-токен
     (его кладут в Negotiate requests-kerberos и другие клиенты без
-    SPNEGO-обёртки). Ключи — из keytab (KRB5_KTNAME), principal при
-    KRB5_PRINCIPAL задаётся явно, иначе принимается любой ключ из keytab.
+    SPNEGO-обёртки). Акцептор-учётные данные готовятся из keytab (KRB5_KTNAME)
+    один раз при старте — см. load_acceptor_credentials.
     """
     import base64
 
@@ -155,17 +202,13 @@ def accept_negotiate_token(header_value: str) -> tuple[str, str]:
 
     import gssapi  # лениво: только kerberos-режим, в образе/проде
 
-    name = None
-    if config.KRB5_PRINCIPAL:
-        name = gssapi.Name(config.KRB5_PRINCIPAL, gssapi.NameType.kerberos_principal)
-    mechs = (gssapi.OID.from_int_seq("1.3.6.1.5.5.2"), gssapi.MechType.kerberos)
+    try:
+        creds_list = _acceptor_credentials()
+    except RuntimeError as exc:
+        logger.warning("%s", exc)
+        raise NegotiateError("keytab недоступен") from exc
     errors: list[str] = []
-    for mech in mechs:
-        try:
-            creds = gssapi.Credentials(usage="accept", name=name, mechs=[mech])
-        except Exception as exc:  # доступ к keytab одинаков для механизмов
-            logger.warning("Акцептор-учётные данные не получены: %s", exc)
-            raise NegotiateError("keytab недоступен") from exc
+    for _mech, creds in creds_list:
         ctx = gssapi.SecurityContext(usage="accept", creds=creds)
         try:
             ctx.step(in_token)  # финальный negTokenResp браузеру не требуется
@@ -358,21 +401,12 @@ def _cli_check() -> int:
             print(f"ПРОБЛЕМА: KDC {kdc} недоступен ({exc})")
 
     try:
-        import gssapi  # лениво: на Windows-разработке не установлен
-    except ImportError:
-        print("ПРОБЛЕМА: модуль gssapi недоступен в образе.")
+        # Тот же путь, что и при старте: principal должен найтись в keytab
+        load_acceptor_credentials()
+    except RuntimeError as exc:
+        print(f"ПРОБЛЕМА: {exc}")
         return 1
-    try:
-        name = None
-        if config.KRB5_PRINCIPAL:
-            name = gssapi.Name(
-                config.KRB5_PRINCIPAL, gssapi.NameType.kerberos_principal
-            )
-        gssapi.Credentials(usage="accept", name=name)
-        print("Акцептор-учётные данные: получены из keytab.")
-    except Exception as exc:  # noqa: BLE001 — диагностика печатает любую причину
-        problems = True
-        print(f"ПРОБЛЕМА: акцептор-учётные данные не получены: {exc}")
+    print("Акцептор-учётные данные: получены из keytab.")
 
     return 1 if problems else 0
 
