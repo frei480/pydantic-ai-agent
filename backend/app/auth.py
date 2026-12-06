@@ -176,8 +176,12 @@ class NegotiateError(Exception):
         self.reason = reason
 
 
-def accept_negotiate_token(header_value: str) -> tuple[str, str]:
-    """Проверить Negotiate-токен из Authorization; вернуть (login, upn).
+def accept_negotiate_token(header_value: str) -> tuple[str, str, bytes | None]:
+    """Проверить Negotiate-токен из Authorization; вернуть (login, upn, токен).
+
+    Третий элемент — токен завершения обмена (negTokenResp с ответом сервера),
+    который браузер ждёт в успешном ответе; `None`, если механизм его не вернул.
+    Билет из чужого realm отклоняется — см. _check_realm.
 
     Работает напрямую через python-gssapi: pyspnego не используется — его
     чистое колесо ``py3-none-any`` Kerberos не поддерживает, а NTLM-ветка
@@ -211,19 +215,33 @@ def accept_negotiate_token(header_value: str) -> tuple[str, str]:
     for _mech, creds in creds_list:
         ctx = gssapi.SecurityContext(usage="accept", creds=creds)
         try:
-            ctx.step(in_token)  # финальный negTokenResp браузеру не требуется
+            out_token = ctx.step(in_token)
         except Exception as exc:  # noqa: BLE001 — детали в лог, клиенту — краткость
             errors.append(str(exc))
             continue
         if ctx.complete:
             upn = str(ctx.initiator_name)  # 'IVANOV@CORP.LOCAL'
             login = upn.split("@", 1)[0].lower()
-            return login, upn
+            _check_realm(upn)
+            return login, upn, out_token or None
         # Механизм понял токен, но обмен не завершён (например, SPNEGO-хинт)
         raise NegotiateError("потребовалось продолжение SPNEGO (не поддерживается)")
     for error in errors:
         logger.warning("Negotiate отклонён: %s", error)
     raise NegotiateError("билет не принят")
+
+
+def _check_realm(upn: str) -> None:
+    """Отклонить билет из чужого realm: иначе ivanov из другого домена — тот же ivanov.
+
+    Realm сервиса — часть SPN после «@»; если её нет, сверять не с чем.
+    """
+    _, separator, service_realm = config.KRB5_PRINCIPAL.partition("@")
+    if not separator or not service_realm:
+        return
+    _, at, realm = upn.rpartition("@")
+    if not at or realm.upper() != service_realm.upper():
+        raise NegotiateError(f"билет из чужого realm: {upn}")
 
 
 # ---- зависимости доступа ----

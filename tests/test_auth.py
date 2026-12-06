@@ -1,5 +1,6 @@
 """Проверки режимов аутентификации, сессий пользователей и зависимостей."""
 import asyncio
+import base64
 import contextlib
 import os
 import sys
@@ -325,6 +326,36 @@ async def check_startup_failure_closes_db():
             await database.close()
 
 
+def check_accept_realm():
+    """Чужой realm отклоняется; свой — в любом регистре; без realm в SPN проверки нет."""
+    from app import auth
+
+    cases = [
+        # (KRB5_PRINCIPAL, имя в билете, ожидаемый логин; None — отказ)
+        ("HTTP/docs.corp@CORP.LOCAL", "IVANOV@OTHER.REALM", None),
+        ("HTTP/docs.corp@CORP.LOCAL", "IVANOV", None),  # realm в билете не указан
+        ("HTTP/docs.corp@CORP.LOCAL", "IVANOV@CORP.LOCAL", "ivanov"),
+        ("HTTP/docs.corp@corp.local", "ivanov@CORP.LOCAL", "ivanov"),
+        ("HTTP/docs.corp@CORP.LOCAL", "ivanov@office.corp@CORP.LOCAL", "ivanov"),
+        ("HTTP/docs.corp", "IVANOV@OTHER.REALM", "ivanov"),
+    ]
+    for spn, ticket, expected in cases:
+        with _fake_gssapi(initiator=ticket), _auth_settings(KRB5_PRINCIPAL=spn):
+            if expected is None:
+                try:
+                    auth.accept_negotiate_token("Negotiate dGVzdA==")
+                except auth.NegotiateError as exc:
+                    assert "чужого realm" in exc.reason, exc.reason
+                else:
+                    raise AssertionError(f"{ticket}: билет из чужого realm принят")
+            else:
+                assert auth.accept_negotiate_token("Negotiate dGVzdA==") == (
+                    expected,
+                    ticket,
+                    b"server-token",
+                )
+
+
 async def check_whoami_flow():
     from app import auth, main
 
@@ -335,7 +366,7 @@ async def check_whoami_flow():
 
     def fake_accept(header_value: str):
         assert "Negotiate" in header_value
-        return "ivanov", "IVANOV@CORP.LOCAL"
+        return "ivanov", "IVANOV@CORP.LOCAL", b"server-token"
 
     with tempfile.TemporaryDirectory() as directory:
         database = Database(os.path.join(directory, "whoami.db"))
@@ -367,6 +398,10 @@ async def check_whoami_flow():
                 assert "Path=/api" in set_cookie
                 assert "httponly" in set_cookie.lower()
                 assert "samesite=strict" in set_cookie.lower()
+                # завершение SPNEGO: токен сервера уходит браузеру в успешном ответе
+                assert response.headers.get("www-authenticate") == (
+                    "Negotiate " + base64.b64encode(b"server-token").decode("ascii")
+                ), response.headers
 
                 # повторный запрос с cookie, уже без Authorization
                 token = response.cookies.get("docs_ai_session")
@@ -386,6 +421,81 @@ async def check_whoami_flow():
                 assert row["upn"] == "IVANOV@CORP.LOCAL"
         finally:
             config.ADMIN_USERS = original_admins
+            auth.accept_negotiate_token = original_accept
+            auth.AUTH_MODE = original_mode
+            main.dbase = original_dbase
+            await database.close()
+
+
+async def check_whoami_without_completion_token():
+    """Механизм не вернул токен завершения — заголовка WWW-Authenticate в 200 нет."""
+    from app import auth, main
+
+    original_dbase = main.dbase
+    original_mode = auth.AUTH_MODE
+    original_accept = auth.accept_negotiate_token
+
+    def accept_without_token(header_value: str):
+        return "ivanov", "IVANOV@CORP.LOCAL", None
+
+    with tempfile.TemporaryDirectory() as directory:
+        database = Database(os.path.join(directory, "whoami-no-token.db"))
+        await database.connect()
+        main.dbase = database
+        auth.AUTH_MODE = "kerberos"
+        auth.accept_negotiate_token = accept_without_token
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=main.app), base_url="http://test"
+            ) as client:
+                response = await client.get(
+                    "/api/auth/whoami",
+                    headers={"Authorization": "Negotiate dGVzdA=="},
+                )
+                assert response.status_code == 200, response.text
+                assert "www-authenticate" not in response.headers, response.headers
+        finally:
+            auth.accept_negotiate_token = original_accept
+            auth.AUTH_MODE = original_mode
+            main.dbase = original_dbase
+            await database.close()
+
+
+async def check_whoami_logs_reject_reason():
+    """Причина отказа — в журнале; клиент получает только «Билет не принят»."""
+    from app import auth, main
+
+    original_dbase = main.dbase
+    original_mode = auth.AUTH_MODE
+    original_accept = auth.accept_negotiate_token
+
+    def ntlm_accept(header_value: str):
+        raise auth.NegotiateError("NTLM не поддерживается: нужен доменный билет")
+
+    with tempfile.TemporaryDirectory() as directory:
+        database = Database(os.path.join(directory, "whoami-logged.db"))
+        await database.connect()
+        main.dbase = database
+        auth.AUTH_MODE = "kerberos"
+        auth.accept_negotiate_token = ntlm_accept
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=main.app), base_url="http://test"
+            ) as client:
+                with unittest.TestCase().assertLogs("app.main", level="WARNING") as logs:
+                    response = await client.get(
+                        "/api/auth/whoami",
+                        headers={
+                            "Authorization": "Negotiate "
+                            "TlRMTVNTUAABAAAAB4IIogAAAAAAAAAAAAAAAAAAAAAFASgKAAAADw=="
+                        },
+                    )
+                assert response.status_code == 401, response.text
+                assert response.json()["detail"] == "Билет не принят", response.text
+                assert any("NTLM не поддерживается" in line for line in logs.output), (
+                    logs.output
+                )
+        finally:
             auth.accept_negotiate_token = original_accept
             auth.AUTH_MODE = original_mode
             main.dbase = original_dbase
@@ -412,10 +522,12 @@ async def check_whoami_bad_token():
             async with AsyncClient(
                 transport=ASGITransport(app=main.app), base_url="http://test"
             ) as client:
-                response = await client.get(
-                    "/api/auth/whoami",
-                    headers={"Authorization": "Negotiate bWFndWtB"},
-                )
+                # причина отказа пишется в журнал — проверяем и заглушаем вывод
+                with unittest.TestCase().assertLogs("app.main", level="WARNING"):
+                    response = await client.get(
+                        "/api/auth/whoami",
+                        headers={"Authorization": "Negotiate bWFndWtB"},
+                    )
                 assert response.status_code == 401, response.text
                 # процесс жив: следующий запрос тоже обрабатывается
                 response = await client.get("/api/auth/whoami")
@@ -497,8 +609,11 @@ asyncio.run(check_acceptor_creds_created_at_startup())
 asyncio.run(check_init_auth_fails_when_creds_unavailable())
 check_keytab_file_prefix()
 check_accept_without_creds_is_reject()
+check_accept_realm()
 asyncio.run(check_startup_failure_closes_db())
 asyncio.run(check_whoami_flow())
+asyncio.run(check_whoami_without_completion_token())
+asyncio.run(check_whoami_logs_reject_reason())
 asyncio.run(check_whoami_bad_token())
 asyncio.run(check_logout())
 check_cli_off_mode()

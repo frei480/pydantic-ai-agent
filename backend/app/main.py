@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hmac
 import json
 import logging
@@ -286,8 +287,10 @@ async def whoami(request: Request, response: Response) -> WhoamiOut:
     authorization = request.headers.get("authorization")
     if authorization:
         try:
-            login, upn = auth.accept_negotiate_token(authorization)
-        except auth.NegotiateError:
+            login, upn, completion = auth.accept_negotiate_token(authorization)
+        except auth.NegotiateError as exc:
+            # Причина отказа — только в журнал: клиенту краткий ответ
+            logger.warning("Negotiate отклонён: %s", exc.reason)
             raise HTTPException(status_code=401, detail="Билет не принят")
         user_id = await dbase.get_or_create_user(login, upn)
         await dbase.touch_user(user_id)
@@ -302,6 +305,11 @@ async def whoami(request: Request, response: Response) -> WhoamiOut:
             samesite="strict",
             path="/api",
         )
+        if completion:
+            # Завершение SPNEGO (RFC 4559): токен сервера в успешном ответе
+            response.headers["WWW-Authenticate"] = (
+                "Negotiate " + base64.b64encode(completion).decode("ascii")
+            )
         return WhoamiOut(login=login, is_admin=auth.is_admin_login(login))
 
     # Заголовок именно в исключении: FastAPI отбрасывает заголовки

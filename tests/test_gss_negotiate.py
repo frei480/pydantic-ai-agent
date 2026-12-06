@@ -12,6 +12,7 @@ AUTH_MODE=kerberos. accept_negotiate_token из app/auth.py проверяетс
     python -X utf8 tests/test_gss_negotiate.py
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -278,6 +279,13 @@ def main() -> int:
         assert "Акцептор-учётные данные не получены" in wrong_log, wrong_log
         assert "HTTP/other@TEST.LOCAL" in wrong_log, wrong_log
         print("8. principal нет в keytab: бэкенд остановился, причина в журнале")
+
+        # 9. Успешный вход несёт завершение SPNEGO: WWW-Authenticate: Negotiate <токен>
+        headers = sh(f"curl -sS --negotiate -u : -D - -o /dev/null {URL}")
+        completed = re.search(r"(?im)^www-authenticate:\s*negotiate\s+(\S+)\s*$", headers)
+        assert completed is not None, headers
+        assert len(completed.group(1)) >= 16, headers  # токен, а не голое «Negotiate»
+        print("9. ответ 200 с WWW-Authenticate: Negotiate <токен завершения>")
     finally:
         cleanup()
 
