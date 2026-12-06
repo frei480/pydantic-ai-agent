@@ -18,7 +18,7 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      # Keytab сервиса HTTP/docs.corp@CORP.LOCAL (выписан администратором домена)
+      # Keytab сервиса — principal из KRB5_PRINCIPAL в .env (выписан администратором домена)
       - type: bind
         source: /etc/krb5.keytab
         target: /etc/krb5.keytab

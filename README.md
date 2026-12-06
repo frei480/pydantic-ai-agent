@@ -330,6 +330,13 @@ cd D:\work\prog\js\npm
    SPN `HTTP/docs.corp@CORP.LOCAL` выписан на сервисную учётную запись,
    DNS-запись `docs.corp` резолвится на сервер приложения с рабочих станций.
    По IP Kerberos не работает — только по этому имени.
+   SPN регистрируется на **полное DNS-имя сервера** и без порта: браузер (Edge,
+   Chrome) запрашивает билет именно на `HTTP/<полное имя>`, каким имя резолвится
+   с рабочей станции. Для адреса `http://docs.corp:8080` это `HTTP/docs.corp`.
+   Если сервер открыт по короткому имени (`http://docs:8080`), а в DNS он записан
+   как `docs.corp.local`, браузер попросит билет на `HTTP/docs.corp.local` — SPN
+   на короткое имя `HTTP/docs` не подойдёт. Выписывает ли контроллер домена билет
+   на нужный SPN, показывает команда `klist get HTTP/<полное имя>` на доменной машине.
 2. **Keytab** сервиса (выписан администратором домена) положить на сервер в
    `/etc/krb5.keytab` — `docker-compose.prod.yml` передаёт его в контейнер тем же
    путём, read-only. Контейнер работает от непривилегированного пользователя
@@ -340,6 +347,8 @@ cd D:\work\prog\js\npm
    основу `deploy/krb5.conf.example`.
 4. В `.env` задать `AUTH_MODE=kerberos`, `ADMIN_USERS=ivanov,petrov`,
    `KRB5_PRINCIPAL=HTTP/docs.corp@CORP.LOCAL` (и аварийный `ADMIN_PASSWORD`).
+   Principal должен быть в keytab: иначе бэкенд не запустится, причина — в
+   `docker compose logs backend`.
    `KRB5_KTNAME=/etc/krb5.keytab` при запуске с prod-override подставляется сам.
 
 Запуск на сервере:
@@ -354,6 +363,11 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 отказ запуска, а не в открытое приложение. С prod-override оба файла
 в `/etc` сервера обязательны: если какого-то нет, `docker compose up`
 завершается ошибкой, не подставляя на место файла пустой каталог.
+
+При старте бэкенд читает keytab и готовит учётные данные приёмника один раз;
+вход по билету их только использует. Билет из другого realm не принимается —
+realm сверяется с realm сервиса в `KRB5_PRINCIPAL`. nginx держит постоянные
+соединения к бэкенду (keep-alive) и передаёт `Authorization` как есть.
 
 Браузеры рабочих станций:
 
@@ -382,6 +396,13 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
    - **`--check`: KDC не найдены в `/etc/krb5.conf`** — realm прописан в
      подключаемом каталоге (`includedir /etc/krb5.conf.d/`), а в контейнер
      передаётся только сам файл: перенести realm и KDC в `/etc/krb5.conf`.
+   - **Отказ запуска: «Акцептор-учётные данные не получены»** — в keytab нет
+     principal из `KRB5_PRINCIPAL`: SPN в `.env` и в keytab разные (шаги 1 и 4).
+   - **В журнале бэкенда «Negotiate отклонён: NTLM не поддерживается»** — браузер
+     не выписал билет на нужный SPN и перешёл на NTLM. Возможная причина — SPN
+     зарегистрирован на короткое имя, а браузер просит полное (шаг 1).
+   - **В журнале «билет из чужого realm»** — домен пользователя не совпадает с realm
+     в `KRB5_PRINCIPAL`; проверьте realm в SPN.
 
 ## Разработка без Docker (локально)
 
@@ -412,6 +433,7 @@ python -X utf8 tests/test_http_sse.py     # FastAPI + SSE + SQLite
 python -X utf8 tests/test_llm_error_e2e.py     # полный дамп ошибки LLM в лог-файл
 python -X utf8 tests/test_model_list.py   # список моделей провайдера: маршрут и правило ключа
 python -X utf8 tests/test_gss_negotiate.py  # доменный вход: KDC и SPNEGO в контейнере (нужны Docker и интернет)
+python -X utf8 tests/test_nginx_proxy.py     # nginx: keep-alive и Authorization перед учебным бэкендом (нужен Docker)
 node --test tests/frontend/model_filter.ts     # фильтр и лимит списка моделей
 ```
 
