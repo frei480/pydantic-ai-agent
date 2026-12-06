@@ -57,7 +57,7 @@ async def check_docs_offline() -> None:
             re.escape(location) + r"\s*\{([^}]*)\}", nginx, flags=re.DOTALL
         )
         assert match is not None, f"в nginx.conf нет локации {location}"
-        assert "proxy_pass http://$backend:8000;" in match.group(1), (
+        assert "proxy_pass http://docs_backend;" in match.group(1), (
             f"локация {location} не проксирует на бэкенд"
         )
 
@@ -82,3 +82,11 @@ def check_dev_proxy_paths() -> None:
         "/docsomething",
     ):
         assert not _should_proxy(path), f"{path} не должен проксироваться"
+
+
+if __name__ == "__main__":
+    import asyncio
+
+    asyncio.run(check_docs_offline())
+    check_dev_proxy_paths()
+    print("DOCS-OFFLINE-OK")

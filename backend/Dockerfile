@@ -50,4 +50,7 @@ ENV DOCS_ROOT=/app/docs \
 
 EXPOSE 8000
 
-CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# keep-alive с nginx: свободное соединение бэкенд держит дольше, чем пул nginx
+# (keepalive_timeout 60s), — первым его закрывает nginx, и запрос не попадает
+# в соединение, которое бэкенд уже закрывает.
+CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-keep-alive", "75"]
