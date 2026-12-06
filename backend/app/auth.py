@@ -87,12 +87,29 @@ def _keytab_available() -> bool:
     return bool(keytab) and os.path.isfile(keytab) and os.access(keytab, os.R_OK)
 
 
+AUTH_MODES = ("auto", "kerberos", "off")
+
+
+def _auth_mode_setting() -> str:
+    """AUTH_MODE из окружения: auto, kerberos или off (регистр и пробелы не важны).
+
+    Неизвестное значение — ошибка: опечатка в .env не должна включать открытый режим.
+    """
+    setting = config.AUTH_MODE_SETTING.strip().lower()
+    if setting not in AUTH_MODES:
+        raise RuntimeError(
+            f"AUTH_MODE={config.AUTH_MODE_SETTING!r}: ожидается auto, kerberos или off"
+        )
+    return setting
+
+
 def _resolve_auth() -> tuple[str, bool]:
     """(итоговый режим, доступен ли keytab) без обращения к БД."""
+    setting = _auth_mode_setting()
     keytab_ok = _keytab_available()
-    if config.AUTH_MODE_SETTING == "kerberos":
+    if setting == "kerberos":
         return "kerberos", keytab_ok
-    if config.AUTH_MODE_SETTING == "auto":
+    if setting == "auto":
         return ("kerberos" if keytab_ok else "off"), keytab_ok
     return "off", keytab_ok
 
@@ -104,8 +121,9 @@ async def init_auth(dbase) -> None:
     недоступный keytab — ошибка запуска (fail-fast), а не тихое отключение.
     """
     global AUTH_MODE
+    setting = _auth_mode_setting()
     mode, keytab_ok = _resolve_auth()
-    if config.AUTH_MODE_SETTING == "kerberos" and not keytab_ok:
+    if setting == "kerberos" and not keytab_ok:
         raise RuntimeError(
             "AUTH_MODE=kerberos: keytab недоступен или нечитаем: "
             f"{config.KRB5_KEYTAB or 'KRB5_KTNAME не задан'}"
@@ -140,7 +158,13 @@ def load_acceptor_credentials() -> None:
     keytab (KRB5_KTNAME). Вызывается при старте: ошибка превращается в
     RuntimeError с причиной, чтобы приложение не запустилось со сломанным входом.
     """
-    import gssapi  # лениво: только kerberos-режим, в образе/проде
+    try:
+        import gssapi  # лениво: только kerberos-режим, в образе/проде
+    except ImportError as exc:
+        raise RuntimeError(
+            "Акцептор-учётные данные не получены: модуль gssapi недоступен — "
+            "доменный вход в этом окружении не заработает"
+        ) from exc
 
     global _acceptor_creds
     try:
@@ -200,8 +224,9 @@ def accept_negotiate_token(header_value: str) -> tuple[str, str, bytes | None]:
         in_token = base64.b64decode(token_text)
     except ValueError as exc:
         raise NegotiateError("токен не является base64") from exc
-    if in_token[:7] == b"NTLMSSP":
-        # Явный NTLM: доменного билета в запросе нет, паролей приложение не принимает.
+    if b"NTLMSSP" in in_token:
+        # NTLM — голый или внутри SPNEGO-обёртки (так браузер переходит на NTLM, когда
+        # не выписал доменный билет). Паролей приложение не принимает.
         raise NegotiateError("NTLM не поддерживается: нужен доменный билет")
 
     import gssapi  # лениво: только kerberos-режим, в образе/проде
@@ -214,13 +239,17 @@ def accept_negotiate_token(header_value: str) -> tuple[str, str, bytes | None]:
     errors: list[str] = []
     for _mech, creds in creds_list:
         ctx = gssapi.SecurityContext(usage="accept", creds=creds)
+        # Всё обращение к контексту — внутри try: после неудачного SPNEGO-обмена step
+        # возвращается, а храненную ошибку GSS python-gssapi выкидывает из свойства
+        # complete — за пределами try она превращалась в 500.
         try:
             out_token = ctx.step(in_token)
+            complete = ctx.complete
+            upn = str(ctx.initiator_name) if complete else ""  # 'IVANOV@CORP.LOCAL'
         except Exception as exc:  # noqa: BLE001 — детали в лог, клиенту — краткость
             errors.append(str(exc))
             continue
-        if ctx.complete:
-            upn = str(ctx.initiator_name)  # 'IVANOV@CORP.LOCAL'
+        if complete:
             login = upn.split("@", 1)[0].lower()
             _check_realm(upn)
             return login, upn, out_token or None
@@ -372,9 +401,13 @@ def _cli_check() -> int:
     """Напечатать по-русски состояние Kerberos-пути; 0 — ок, 1 — проблемы."""
     import socket
 
-    mode, keytab_ok = _resolve_auth()
-    setting = config.AUTH_MODE_SETTING
-    print(f"Настройка AUTH_MODE: {setting}")
+    try:
+        mode, keytab_ok = _resolve_auth()
+        setting = _auth_mode_setting()
+    except RuntimeError as exc:
+        print(f"ПРОБЛЕМА: {exc}")
+        return 1
+    print(f"Настройка AUTH_MODE: {config.AUTH_MODE_SETTING}")
     print(f"KRB5_KTNAME: {config.KRB5_KEYTAB or '(не задан)'}")
     print(f"KRB5_PRINCIPAL: {config.KRB5_PRINCIPAL or '(из keytab)'}")
 

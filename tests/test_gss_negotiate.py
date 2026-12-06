@@ -11,6 +11,7 @@ AUTH_MODE=kerberos. accept_negotiate_token из app/auth.py проверяетс
 и собранный образ — `docker compose build backend`. Запуск:
     python -X utf8 tests/test_gss_negotiate.py
 """
+import base64
 import os
 import re
 import subprocess
@@ -21,6 +22,32 @@ import time
 IMAGE = os.environ.get("BACKEND_IMAGE", "pydantic-ai-agent-backend:latest")
 CONTAINER = "krb-e2e-gss"
 URL = "http://localhost:8000/api/auth/whoami"
+
+# NTLM-сообщение Negotiate (тип 1): голое — так его присылают curl --ntlm и часть
+# библиотек, а в SPNEGO-обёртке — так его присылают браузеры, когда не выписали
+# доменный билет и перешли на NTLM.
+NTLM_NEGOTIATE = base64.b64decode(
+    "TlRMTVNTUAABAAAAB4IIogAAAAAAAAAAAAAAAAAAAAAFASgKAAAADw=="
+)
+
+
+def _der_length(size: int) -> bytes:
+    if size < 128:
+        return bytes([size])
+    encoded = size.to_bytes((size.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(encoded)]) + encoded
+
+
+def _spnego_wrapped(ntlm: bytes) -> bytes:
+    """NegTokenInit (RFC 4178): механизмы Kerberos и NTLM, NTLM-сообщение в mechToken."""
+    kerberos_oid = bytes.fromhex("06092a864882f712010202")
+    ntlm_oid = bytes.fromhex("060a2b06010401823702020a")
+    mech_types = b"\x30" + _der_length(len(kerberos_oid) + len(ntlm_oid)) + kerberos_oid + ntlm_oid
+    mech_list = b"\xa0" + _der_length(len(mech_types)) + mech_types
+    mech_token = b"\x04" + _der_length(len(ntlm)) + ntlm
+    token_field = b"\xa2" + _der_length(len(mech_token)) + mech_token
+    body = bytes.fromhex("06062b0601050502") + mech_list + token_field
+    return b"\x60" + _der_length(len(body)) + body
 
 SETUP_SH = r"""#!/bin/sh
 # Локальный KDC (realm TEST.LOCAL) + principals для проверки SPNEGO-входа.
@@ -239,7 +266,17 @@ def main() -> int:
             "'Authorization: Negotiate TlRMTVNTUAABAAAAB4IIogAAAAAAAAAAAAAAAAAAAAAFASgKAAAADw=='",
         )
         assert code == 401, f"NTLM-токен: {code}"
-        print("4. без билета, мусорный и NTLM-токен: 401")
+        # NTLM внутри SPNEGO-обёртки — как браузер без доменного билета
+        wrapped = base64.b64encode(_spnego_wrapped(NTLM_NEGOTIATE)).decode("ascii")
+        code, _ = http(URL, "-H", f"'Authorization: Negotiate {wrapped}'")
+        assert code == 401, f"NTLM в SPNEGO-обёртке: {code}"
+        # В журнале — понятная причина для обоих, а не трассировка Python
+        ntlm_log = sh("grep -a 'NTLM не поддерживается' /tmp/app.log | wc -l").strip()
+        assert ntlm_log == "2", f"записей «NTLM не поддерживается» в журнале: {ntlm_log}"
+        # grep -c выходит с кодом 1, когда совпадений нет, — поэтому через sh_code
+        _, tracebacks = sh_code("grep -ac Traceback /tmp/app.log")
+        assert tracebacks.strip() == "0", "в журнале трассировка Python"
+        print("4. без билета, мусорный, NTLM-токен и NTLM в SPNEGO-обёртке: 401")
 
         # 5. Вызов без билета отвечает WWW-Authenticate: Negotiate
         headers = sh(f"curl -s -D - -o /dev/null {URL}")

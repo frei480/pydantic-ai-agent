@@ -8,12 +8,14 @@ import tempfile
 import time
 import types
 import unittest
+from pathlib import Path
 
 from httpx import ASGITransport, AsyncClient
 
 sys.path.insert(0, "backend")
 
 from app import config  # noqa: E402
+from app.admin_content import AdminContentStore  # noqa: E402
 from app.db import Database  # noqa: E402
 
 
@@ -104,11 +106,17 @@ class _FakeContext:
     def __init__(self, fake, creds):
         self._fake = fake
         self._mech = creds[2]  # creds — тройка (usage, name, mech)
-        self.complete = False
         self.initiator_name = None
 
+    @property
+    def complete(self):
+        # Так ведёт себя настоящий python-gssapi после неудачного SPNEGO-обмена:
+        # step возвращается, а храненную ошибку GSS выкидывает уже свойство complete.
+        if self._fake.state["complete_error"] is not None:
+            raise self._fake.state["complete_error"]
+        return self.initiator_name is not None
+
     def step(self, token):
-        self.complete = True
         self.initiator_name = self._fake.state["initiator"]
         # SPNEGO возвращает токен завершения, «сырый» Kerberos — пустой
         return b"" if self._mech == "kerberos" else self._fake.state["out"]
@@ -128,6 +136,7 @@ class _FakeGssapi:
             "error": None,  # их создание заканчивается этим исключением
             "initiator": "IVANOV@CORP.LOCAL",  # имя в принятом билете
             "out": b"server-token",  # токен завершения от сервера
+            "complete_error": None,  # ошибка GSS, выкидываемая свойством complete
         }
 
     def Name(self, value, name_type):  # noqa: N802 — имя из API gssapi
@@ -174,6 +183,35 @@ def _auth_settings(**values):
         for name, value in originals.items():
             setattr(config, name, value)
         auth.AUTH_MODE = original_mode
+
+
+def _der_length(size: int) -> bytes:
+    """Длина DER: до 127 — один октет, дальше — с числом октетов длины в первом."""
+    if size < 128:
+        return bytes([size])
+    encoded = size.to_bytes((size.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(encoded)]) + encoded
+
+
+def _spnego_wrapped(ntlm: bytes) -> bytes:
+    """NegTokenInit (RFC 4178): список механизмов Kerberos и NTLM, NTLM-сообщение в mechToken.
+
+    Так браузер кладёт NTLM в заголовок Negotiate, когда не выписал доменный билет:
+    токен начинается с тега 0x60, а «NTLMSSP» сидит внутри.
+    """
+    kerberos_oid = bytes.fromhex("06092a864882f712010202")
+    ntlm_oid = bytes.fromhex("060a2b06010401823702020a")
+    mech_types = b"\x30" + _der_length(len(kerberos_oid) + len(ntlm_oid)) + kerberos_oid + ntlm_oid
+    mech_list = b"\xa0" + _der_length(len(mech_types)) + mech_types
+    mech_token = b"\x04" + _der_length(len(ntlm)) + ntlm
+    token_field = b"\xa2" + _der_length(len(mech_token)) + mech_token
+    body = bytes.fromhex("06062b0601050502") + mech_list + token_field
+    return b"\x60" + _der_length(len(body)) + body
+
+
+NTLM_NEGOTIATE = base64.b64decode(
+    "TlRMTVNTUAABAAAAB4IIogAAAAAAAAAAAAAAAAAAAAAFASgKAAAADw=="
+)
 
 
 async def check_require_user_off():
@@ -251,6 +289,45 @@ async def check_init_auth_fails_when_creds_unavailable():
                 await database.close()
 
 
+async def check_unknown_auth_mode_refuses_start():
+    """Опечатка в AUTH_MODE — отказ запуска, а не тихий открытый режим off."""
+    from app import auth
+
+    with tempfile.TemporaryDirectory() as directory:
+        database = Database(os.path.join(directory, "auth-mode.db"))
+        await database.connect()
+        try:
+            # режимы off печатают предупреждение в журнал — проверяем и заглушаем вывод
+            with unittest.TestCase().assertLogs("app.auth", level="WARNING"):
+                for typo in ("kerberus", ""):
+                    with _auth_settings(AUTH_MODE_SETTING=typo, KRB5_KEYTAB=""):
+                        try:
+                            await auth.init_auth(database)
+                        except RuntimeError as exc:
+                            message = str(exc)
+                        else:
+                            raise AssertionError(
+                                f"AUTH_MODE={typo!r}: ожидался отказ запуска, а не режим off"
+                            )
+                        assert "AUTH_MODE" in message and "auto" in message, message
+                # регистр и пробелы — не опечатка: режим понимается как заданный
+                with _auth_settings(AUTH_MODE_SETTING=" Off ", KRB5_KEYTAB=""):
+                    await auth.init_auth(database)
+                    assert auth.AUTH_MODE == "off"
+                with _auth_settings(AUTH_MODE_SETTING=" AUTO ", KRB5_KEYTAB=""):
+                    await auth.init_auth(database)
+                    assert auth.AUTH_MODE == "off"
+                with _auth_settings(AUTH_MODE_SETTING="Kerberos", KRB5_KEYTAB=""):
+                    try:
+                        await auth.init_auth(database)
+                    except RuntimeError as exc:
+                        assert "keytab" in str(exc), str(exc)  # режим kerberos без keytab
+                    else:
+                        raise AssertionError("Kerberos без keytab: ожидался отказ запуска")
+        finally:
+            await database.close()
+
+
 def check_keytab_file_prefix():
     """KRB5_KTNAME=FILE:/etc/krb5.keytab — та же запись пути, что и без префикса."""
     from app import auth
@@ -285,6 +362,70 @@ def check_accept_without_creds_is_reject():
         assert any("Key table entry not found" in line for line in logs.output), logs.output
 
 
+def check_missing_gssapi_is_named_problem():
+    """gssapi не установлен: отказ запуска с названной причиной, а не трассировка Python."""
+    from app import auth
+
+    original_module = sys.modules.get("gssapi")
+    sys.modules["gssapi"] = None  # import gssapi возбуждает ImportError
+    auth._acceptor_creds = None
+    try:
+        try:
+            auth.load_acceptor_credentials()
+        except RuntimeError as exc:
+            message = str(exc)
+        except ImportError as exc:
+            raise AssertionError(f"ImportError вместо RuntimeError: {exc}") from exc
+        else:
+            raise AssertionError("ожидался RuntimeError")
+        assert "gssapi" in message, message
+    finally:
+        if original_module is None:
+            sys.modules.pop("gssapi", None)
+        else:
+            sys.modules["gssapi"] = original_module
+        auth._acceptor_creds = None
+
+
+def check_ntlm_in_spnego_wrapper_rejected():
+    """NTLM внутри SPNEGO-обёртки (как у браузера) отклоняется с той же понятной причиной."""
+    from app import auth
+
+    wrapped = _spnego_wrapped(NTLM_NEGOTIATE)
+    assert not wrapped.startswith(b"NTLMSSP") and b"NTLMSSP" in wrapped
+    with _fake_gssapi():  # поддельный gssapi принял бы любой токен
+        for token in (NTLM_NEGOTIATE, wrapped):
+            try:
+                auth.accept_negotiate_token(
+                    "Negotiate " + base64.b64encode(token).decode("ascii")
+                )
+            except auth.NegotiateError as exc:
+                assert "NTLM не поддерживается" in exc.reason, exc.reason
+            else:
+                raise AssertionError("NTLM-токен принят")
+
+
+def check_gss_error_after_step_is_reject():
+    """Ошибка GSS, вылетевшая из свойства контекста после step, — отказ, а не 500.
+
+    Настоящий python-gssapi после неудачного SPNEGO-обмена возвращает из step
+    результат и хранит ошибку; она вылетает при обращении к ctx.complete.
+    """
+    from app import auth
+
+    with _fake_gssapi(complete_error=Exception("Invalid token was supplied")):
+        with unittest.TestCase().assertLogs("app.auth", level="WARNING") as logs:
+            try:
+                auth.accept_negotiate_token("Negotiate dGVzdA==")
+            except auth.NegotiateError as exc:
+                assert exc.reason == "билет не принят", exc.reason
+            except Exception as exc:  # noqa: BLE001
+                raise AssertionError(f"ошибка GSS ушла наружу: {exc!r}") from exc
+            else:
+                raise AssertionError("ожидался NegotiateError")
+        assert any("Invalid token was supplied" in line for line in logs.output), logs.output
+
+
 async def check_startup_failure_closes_db():
     """Отказ запуска после соединения с БД: соединение закрывается.
 
@@ -292,11 +433,13 @@ async def check_startup_failure_closes_db():
     завершается после «Application startup failed» — контейнер остаётся
     «работающим» с неработающим приложением.
     """
-    from app import auth, main
+    from app import agent, auth, main
 
     original_dbase = main.dbase
     original_init = auth.init_auth
     original_preload = main.preload_doc_catalogs
+    original_store = main.admin_content
+    original_config = agent.current_agent_admin_config()
 
     async def failing_init(database):
         raise RuntimeError("отказ запуска")
@@ -304,6 +447,10 @@ async def check_startup_failure_closes_db():
     with tempfile.TemporaryDirectory() as directory:
         database = Database(os.path.join(directory, "startup-fail.db"))
         main.dbase = database
+        # Хранилище контента админки — во временную папку: lifespan его инициализирует
+        # и пишет в него файлы, а хранилище модуля построено от пути базы по умолчанию
+        # (/app/data). Настройку агента lifespan тоже меняет — возвращаем в finally.
+        main.admin_content = AdminContentStore(Path(directory))
         auth.init_auth = failing_init
         # Каталог документации на машине разработки отсутствует; здесь он не при чём
         main.preload_doc_catalogs = lambda root: {}
@@ -322,6 +469,10 @@ async def check_startup_failure_closes_db():
         finally:
             main.preload_doc_catalogs = original_preload
             auth.init_auth = original_init
+            main.admin_content = original_store
+            agent.configure_agent_admin_content(
+                original_config, Path("backend/app/skills").resolve()
+            )
             main.dbase = original_dbase
             await database.close()
 
@@ -602,13 +753,25 @@ def check_cli_kerberos_missing_keytab():
     assert "keytab" in output.lower(), output
 
 
+def check_cli_unknown_auth_mode():
+    """--check не должен одобрять опечатку в AUTH_MODE («выключена», код 0)."""
+    result = _run_auth_check({"AUTH_MODE": "Kerberos"})
+    output = (result.stdout or "") + (result.stderr or "")
+    assert result.returncode == 1, output
+    assert "AUTH_MODE" in output, output
+
+
 check_session_token_roundtrip()
 asyncio.run(check_init_auth_modes())
 asyncio.run(check_require_user_off())
 asyncio.run(check_acceptor_creds_created_at_startup())
 asyncio.run(check_init_auth_fails_when_creds_unavailable())
+asyncio.run(check_unknown_auth_mode_refuses_start())
 check_keytab_file_prefix()
 check_accept_without_creds_is_reject()
+check_missing_gssapi_is_named_problem()
+check_gss_error_after_step_is_reject()
+check_ntlm_in_spnego_wrapper_rejected()
 check_accept_realm()
 asyncio.run(check_startup_failure_closes_db())
 asyncio.run(check_whoami_flow())
@@ -618,4 +781,5 @@ asyncio.run(check_whoami_bad_token())
 asyncio.run(check_logout())
 check_cli_off_mode()
 check_cli_kerberos_missing_keytab()
+check_cli_unknown_auth_mode()
 print("AUTH-OK")
